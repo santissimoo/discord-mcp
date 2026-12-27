@@ -1,0 +1,7 @@
+{
+  "name": "discord",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "dependencies": { "apps": "0.0.1-beta.143" }
+}
