@@ -63,7 +63,7 @@ const discord = defineProvider({
   },
   async health({ account, fetch, signal }) {
     const me = await read<User>(
-      await fetch(api + "/users/@me", { redirect: "error", signal, headers: account.headers() }),
+      await fetch(api + "/users/@me", { redirect: "manual", signal, headers: account.headers() }),
     );
     return { accountInfo: identity(me) };
   },
@@ -96,7 +96,7 @@ const bot = defineProvider({
     id(guildId);
     id(channelId);
     const me = await read<User>(
-      await fetch(api + "/users/@me", { redirect: "error", signal, headers: account.headers() }),
+      await fetch(api + "/users/@me", { redirect: "manual", signal, headers: account.headers() }),
     );
     return { accountInfo: identity(me, true) };
   },
@@ -121,7 +121,7 @@ async function request<T>(ctx: Client, path: string, botAccount?: Bot, body?: ob
   const signal = AbortSignal.any([AbortSignal.timeout(15000), ...(ctx.signal ? [ctx.signal] : [])]);
   return read<T>(
     await ctx.fetch(api + path, {
-      redirect: "error",
+      redirect: "manual",
       signal,
       headers: { ...(botAccount ?? ctx.user.accounts.discord).headers(), "content-type": "application/json" },
       method: body ? "POST" : "GET",
