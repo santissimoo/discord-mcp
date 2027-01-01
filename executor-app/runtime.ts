@@ -14,7 +14,15 @@ type Results = {
 };
 export type Operation = keyof Results;
 export type Scope = { userId: string; guildId: string; channelId: string };
-type Request = { kind: "request"; auth: "oauth" | "bot"; path: string; next: string; body?: object };
+type Column = { key: string; path: string[]; kind: "string" | "boolean" };
+type Request = {
+  kind: "request";
+  auth: "oauth" | "bot";
+  path: string;
+  next: string;
+  body?: object;
+  columns?: Column[];
+};
 type Commit = {
   kind: "commit";
   last: string;
@@ -22,6 +30,24 @@ type Commit = {
   value: Poll;
 };
 type Step<T> = Request | Commit | { kind: "cursor" } | { kind: "result"; value: T } | { kind: "error"; message: string };
+
+function projectPage(data: unknown, columns: Column[]) {
+  if (!Array.isArray(data)) throw new Error("Unexpected Discord response.");
+  return data.map((source: unknown) => {
+    const row: Record<string, unknown> = {};
+    for (const { key, path, kind } of columns) {
+      let value = source;
+      for (const name of path) {
+        if (!value || typeof value !== "object" || !Object.hasOwn(value, name))
+          throw new Error("Unexpected Discord response.");
+        value = (value as Record<string, unknown>)[name];
+      }
+      if (typeof value !== kind) throw new Error("Unexpected Discord response.");
+      row[key] = value;
+    }
+    return row;
+  });
+}
 
 function session() {
   const core = create();
@@ -77,6 +103,7 @@ export async function execute<K extends Operation>(
         throw new Error(step.message);
       case "request":
         data = await host.request(step);
+        if (step.columns) return projectPage(data, step.columns) as Results[K];
         stage = step.next;
         break;
       case "cursor":

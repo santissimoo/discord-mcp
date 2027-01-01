@@ -18,6 +18,10 @@ priv fn field_id(obj: std.json.Cursor, key: str) -> str fails { Rejected } {
     id(obj.str_or(key, "") ?? "")?
 }
 
+// The host copies these fields directly from HTTP pages without re-encoding message text.
+@derive(std.Json)
+priv struct Column { key: str, path: Vec<str>, kind: str = "string" }
+
 priv fn request(mut out: std.json.Writer, auth: str, path: str, next: str) {
     out.field_str("kind", "request")
     out.field_str("auth", auth)
@@ -101,6 +105,11 @@ priv fn identity(
                 path.push("&after=$after")
             }
             request(mut out, "oauth", path, "servers")
+            out.field<Vec<Column>>("columns", [
+                Column { key: "id", path: ["id"] },
+                Column { key: "name", path: ["name"] },
+                Column { key: "owner", path: ["owner"], kind: "boolean" },
+            ])
         },
         "membership" => {
             let guild = field_id(input, "guildId")?
@@ -138,6 +147,13 @@ priv fn channel(
             path.push("&before=$before")
         }
         request(mut out, "bot", path, "history")
+        out.field<Vec<Column>>("columns", [
+            Column { key: "id", path: ["id"] },
+            Column { key: "author", path: ["author", "username"] },
+            Column { key: "authorId", path: ["author", "id"] },
+            Column { key: "text", path: ["content"] },
+            Column { key: "timestamp", path: ["timestamp"] },
+        ])
     } else if op == "post" {
         let nonce = field_id(input, "nonce")?
         let text = input.field("text")?.as_str()?
@@ -184,32 +200,12 @@ priv fn result(
         out.field_str("joinedAt", data.field("joined_at")?.as_str()?)
         out.field("roles", data.field("roles")?.decode<Vec<str>>()?)
         out.end_object()
-    } else if stage == "posted" {
+    } else {
         out.begin_object()
         out.field_bool("posted", true)
         out.field_str("channelId", field_id(scope, "channelId")?)
         out.field_str("messageId", data.field("id")?.as_str()?)
         out.end_object()
-    } else {
-        let page = data
-        out.begin_array()
-        loop {
-            let .Some(item) = page.next_elem()? else { break }
-            out.begin_object()
-            out.field_str("id", item.field("id")?.as_str()?)
-            if stage == "servers" {
-                out.field_str("name", item.field("name")?.as_str()?)
-                out.field_bool("owner", item.field("owner")?.as_bool()?)
-            } else {
-                let author = item.field("author")?
-                out.field_str("author", author.field("username")?.as_str()?)
-                out.field_str("authorId", author.field("id")?.as_str()?)
-                out.field_str("text", item.field("content")?.as_str()?)
-                out.field_str("timestamp", item.field("timestamp")?.as_str()?)
-            }
-            out.end_object()
-        }
-        out.end_array()
     }
 }
 
@@ -241,7 +237,7 @@ priv fn advance(frame: std.json.Cursor) -> str fails { std.json.Bad, Rejected } 
             request(mut out, "bot", path, "poll")
         },
         "poll" => poll(mut out, scope, data, frame.opt_str("before")?)?,
-        "posted" | "history" | "membership" | "servers" => result(mut out, stage, data, scope)?,
+        "posted" | "membership" => result(mut out, stage, data, scope)?,
         _ => fail Rejected { message: "Unexpected Discord operation." },
     }
     out.end_object()

@@ -1,6 +1,17 @@
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, isAbsolute, join } from "node:path";
+
+const toolchain = process.env.BLOOD_030_DIR ?? join(homedir(), ".blood/toolchains/v0.0.30");
+if (!isAbsolute(toolchain) || toolchain.includes(delimiter))
+  throw new Error("BLOOD_030_DIR must be a single absolute directory.");
+const blood = join(toolchain, "blood");
+const env = {
+  ...process.env,
+  PATH: [toolchain, process.env.PATH].filter(Boolean).join(delimiter),
+  BLOOD_TOOLCHAIN: "local",
+  BLOOD_CPU: "-mno-simd128",
+};
 
 const dir = mkdtempSync(join(tmpdir(), "discord-"));
 const wasm = join(dir, "core.wasm");
@@ -9,7 +20,7 @@ const js = join(dir, "core.js");
 function run(...cmd) {
   const result = Bun.spawnSync(cmd, {
     cwd: "core",
-    env: { ...process.env, BLOOD_TOOLCHAIN: "local", BLOOD_CPU: "-mno-simd128" },
+    env,
     stderr: "inherit",
   });
   if (!result.success) {
@@ -20,13 +31,13 @@ function run(...cmd) {
 }
 
 try {
-  const version = run("blood", "--version");
-  if (!/^blood 0\.0\.30 /.test(version)) throw new Error("Put Blood 0.0.30 first on PATH.");
+  const version = run(blood, "--version");
+  if (!/^blood 0\.0\.30 /.test(version)) throw new Error("Expected Blood 0.0.30 in the selected toolchain directory.");
   console.log(version.trim());
-  console.log(run("blood", "check").trim());
-  console.log(run("blood", "lint").trim());
+  console.log(run(blood, "check").trim());
+  console.log(run(blood, "lint").trim());
   run(
-    "blood", "build", "discord", "--offline", "--emit", "cdylib",
+    blood, "build", "discord", "--offline", "--emit", "cdylib",
     "--target", "wasm32-unknown-unknown", "--opt", "s", "-o", wasm,
   );
   run("wasm2js", wasm, "--all-features", "-O", "-o", js);

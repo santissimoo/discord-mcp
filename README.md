@@ -23,13 +23,13 @@ response mapping, post policy and polling in `core/`. Executor owns the tool
 schemas, approvals, credentials, HTTP, SQL transactions and event delivery.
 Each invocation gets its own copy of the compiled module's memory.
 
-Use Bun, Blood 0.0.30 and LLVM's `wasm-ld` on the build machine. Put the
-pinned Blood distribution first on `PATH`. Point `BLOOD_WASM_LD` at the
-linker if it is outside `PATH`.
+Use Bun, Blood 0.0.30 and LLVM's `wasm-ld` on the build machine. The build
+uses `~/.blood/toolchains/v0.0.30/blood` and prepends its directory to the
+subprocess search path. Set `BLOOD_030_DIR` to an absolute directory for a
+different installation of this release. Set `BLOOD_WASM_LD` if the linker
+is outside `PATH`.
 
 ```sh
-export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
-export BLOOD_TOOLCHAIN=local
 bun install --frozen-lockfile --ignore-scripts
 bun run check
 ```
