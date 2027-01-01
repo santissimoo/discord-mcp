@@ -20,19 +20,12 @@ import {
   type QueryContext,
 } from "apps";
 import { always } from "apps/operations/approval";
-import { primary } from "./primary";
+import { primary } from "./primary.js";
+import { execute, type Operation, type Scope } from "./runtime.js";
 
 const api = "https://discord.com/api/v10";
-const id = (value: string) => {
-  if (typeof value !== "string" || !/^[1-9][0-9]{0,19}$/.test(value)) throw new Error("Invalid Discord ID.");
-  return value;
-};
-type User = { id: string; username: string; global_name?: string | null; bot?: boolean };
-type Guild = { id: string; name: string; owner: boolean };
-type Member = { nick?: string; joined_at: string; roles: string[] };
-type Message = { id: string; channel_id: string; author: User; content: string; timestamp: string };
 
-async function read<T>(response: Response): Promise<T> {
+async function read(response: Response): Promise<unknown> {
   if (response.status === 429)
     throw new Error(
       "Discord rate limited this request. Retry after " +
@@ -40,12 +33,11 @@ async function read<T>(response: Response): Promise<T> {
         " seconds.",
     );
   if (!response.ok) throw new Error("Discord request failed (HTTP " + response.status + ").");
-  return response.json() as Promise<T>;
+  return response.json();
 }
 
-function identity(user: User, bot = false) {
-  if (!!user.bot !== bot || !user.username) throw new Error("Wrong Discord account type.");
-  return { externalId: id(user.id), username: user.username, displayName: user.global_name || user.username };
+function scope({ userId, guildId, channelId }: Scope): Scope {
+  return { userId, guildId, channelId };
 }
 
 const discord = defineProvider({
@@ -62,10 +54,11 @@ const discord = defineProvider({
     }),
   },
   async health({ account, fetch, signal }) {
-    const me = await read<User>(
-      await fetch(api + "/users/@me", { redirect: "manual", signal, headers: account.headers() }),
-    );
-    return { accountInfo: identity(me) };
+    const accountInfo = await execute("health", {}, null, {
+      request: async ({ path }) =>
+        read(await fetch(api + path, { redirect: "manual", signal, headers: account.headers() })),
+    });
+    return { accountInfo };
   },
 });
 
@@ -91,14 +84,11 @@ const bot = defineProvider({
     }),
   },
   async health({ account, fetch, signal }) {
-    const { userId, guildId, channelId } = account.fields;
-    id(userId);
-    id(guildId);
-    id(channelId);
-    const me = await read<User>(
-      await fetch(api + "/users/@me", { redirect: "manual", signal, headers: account.headers() }),
-    );
-    return { accountInfo: identity(me, true) };
+    const accountInfo = await execute("botHealth", {}, scope(account.fields), {
+      request: async ({ path }) =>
+        read(await fetch(api + path, { redirect: "manual", signal, headers: account.headers() })),
+    });
+    return { accountInfo };
   },
 });
 
@@ -114,96 +104,100 @@ const requirements = {
 };
 type Context = QueryContext<typeof requirements>;
 type Write = MutationContext<typeof requirements>;
-type Client = Pick<Context, "fetch" | "user" | "signal">;
-type Bot = Client["user"]["accounts"]["bot"][number];
 
-async function request<T>(ctx: Client, path: string, botAccount?: Bot, body?: object) {
-  const signal = AbortSignal.any([AbortSignal.timeout(15000), ...(ctx.signal ? [ctx.signal] : [])]);
-  return read<T>(
-    await ctx.fetch(api + path, {
-      redirect: "manual",
-      signal,
-      headers: { ...(botAccount ?? ctx.user.accounts.discord).headers(), "content-type": "application/json" },
-      method: body ? "POST" : "GET",
-      body: body ? JSON.stringify(body) : undefined,
-    }),
-  );
+function run<K extends Exclude<Operation, "health" | "botHealth">>(
+  ctx: Context | Write,
+  operation: K,
+  input: object,
+) {
+  const { discord, bot } = ctx.user.accounts;
+  const account = bot.length === 1 ? bot[0] : undefined;
+  const channelTool = operation === "history" || operation === "post" || operation === "poll";
+  const scoped = account && channelTool ? scope(account.fields) : null;
+
+  function pollStorage() {
+    if (operation !== "poll" || !("events" in ctx) || !account || !scoped)
+      throw new Error("Missing Discord poll context.");
+    const key = [discord.id, account.id, scoped.channelId];
+    return { ctx, key, botId: account.id, channelId: scoped.channelId, guildId: scoped.guildId };
+  }
+  function cursor() {
+    const { ctx, key } = pollStorage();
+    return ctx.sql
+      .exec<{ last_id: string }>("SELECT last_id FROM cursors WHERE account=? AND bot=? AND channel=?", ...key)
+      .toArray()[0]?.last_id;
+  }
+
+  return execute(operation, input, scoped, {
+    isPrimary: (id) => !!primary && id === primary,
+    async request({ auth, path, body }) {
+      const selected = auth === "bot" ? account : discord;
+      if (!selected) throw new Error("Missing Discord account.");
+      if (body && (operation !== "post" || auth !== "bot" || !("dryRun" in input) || input.dryRun !== false))
+        throw new Error("Discord write disabled.");
+      const signal = AbortSignal.any([AbortSignal.timeout(15000), ...(ctx.signal ? [ctx.signal] : [])]);
+      return read(
+        await ctx.fetch(api + path, {
+          redirect: "manual",
+          signal,
+          headers: { ...selected.headers(), "content-type": "application/json" },
+          method: body ? "POST" : "GET",
+          body: body ? JSON.stringify(body) : undefined,
+        }),
+      );
+    },
+    cursor,
+    commit({ last, events, value }, before) {
+      const { ctx, key, channelId, guildId, botId } = pollStorage();
+      return ctx.sql.transaction(() => {
+        if (cursor() !== before) throw new Error("Concurrent poll. Try again on the next tick.");
+        for (const { messageId, timestamp } of events) {
+          ctx.events.emit(
+            "message.created",
+            { channelId, guildId, messageId },
+            { account: botId, id: messageId, filters: { channelId }, occurredAt: Date.parse(timestamp) },
+          );
+        }
+        ctx.sql.exec(
+          "INSERT OR REPLACE INTO cursors(account,bot,channel,last_id) VALUES (?,?,?,?)",
+          ...key,
+          last,
+        );
+        return value;
+      });
+    },
+  });
 }
 
-async function current(ctx: Client) {
-  const info = identity(await request<User>(ctx, "/users/@me"));
-  if (!primary || info.externalId !== primary)
-    throw new Error("This Discord login is disabled for this installation.");
-  return info;
-}
 const whoAmI = query(
   { description: "Verify the one active Discord profile.", input: object({}) },
-  async (ctx: Context) => current(ctx),
+  (ctx: Context) => run(ctx, "whoAmI", {}),
 );
 const servers = query(
   {
     description: "List up to 200 Discord servers. Pass the last ID as after for the next page.",
     input: object({ after: string().optional() }),
   },
-  async (ctx: Context, { after }) => {
-    await current(ctx);
-    const page = await request<Guild[]>(
-      ctx,
-      "/users/@me/guilds?limit=200" + (after === undefined ? "" : "&after=" + id(after)),
-    );
-    return page.map(({ id, name, owner }) => ({ id, name, owner }));
-  },
+  (ctx: Context, input) => run(ctx, "servers", input),
 );
+
 const membership = query(
   {
     description: "Read your own nickname, role IDs and join time for a Discord server.",
     input: object({ guildId: string() }),
   },
-  async (ctx: Context, { guildId }) => {
-    await current(ctx);
-    const member = await request<Member>(ctx, "/users/@me/guilds/" + id(guildId) + "/member");
-    return { nickname: member.nick ?? null, joinedAt: member.joined_at, roles: member.roles };
-  },
+  (ctx: Context, input) => run(ctx, "membership", input),
 );
 
-async function channel(ctx: Client, requested?: string) {
-  const bots = ctx.user.accounts.bot;
-  if (bots.length !== 1) throw new Error("Connect exactly one scoped Discord bot to use channels.");
-  const account = bots[0];
-  const { userId, guildId, channelId } = account.fields;
-  if (requested !== undefined && id(requested) !== id(channelId)) throw new Error("Channel not allowed.");
-  if ((await current(ctx)).externalId !== id(userId)) throw new Error("Bot is bound to another user.");
-  await request<Member>(ctx, "/users/@me/guilds/" + id(guildId) + "/member");
-  const path = "/channels/" + id(channelId);
-  const info = await request<{ id: string; guild_id: string; type: number }>(ctx, path, account);
-  if (info.id !== channelId || info.guild_id !== guildId || info.type !== 0)
-    throw new Error("Expected the configured server text channel.");
-  return { account, guildId, channelId, path: path + "/messages" };
-}
 const history = query(
   {
     description:
       "Read recent messages as the configured Discord bot. Empty text can mean Message Content is restricted.",
     input: object({ channelId: string(), before: string().optional(), limit: number().default(20) }),
   },
-  async (ctx: Context, { channelId, before, limit }) => {
-    if (!Number.isInteger(limit) || limit < 1 || limit > 100)
-      throw new Error("Use an integer limit from 1 to 100.");
-    const { account, path } = await channel(ctx, channelId);
-    const page = await request<Message[]>(
-      ctx,
-      path + "?limit=" + limit + (before === undefined ? "" : "&before=" + id(before)),
-      account,
-    );
-    return page.map((m) => ({
-      id: m.id,
-      author: m.author.username,
-      authorId: m.author.id,
-      text: m.content,
-      timestamp: m.timestamp,
-    }));
-  },
+  (ctx: Context, input) => run(ctx, "history", input),
 );
+
 const post = mutation(
   {
     approval: always(),
@@ -216,20 +210,7 @@ const post = mutation(
       dryRun: boolean().default(true),
     }),
   },
-  async (ctx: Write, input) => {
-    if (!input.text.trim() || input.text.length > 2000) throw new Error("Supply 1 to 2000 characters.");
-    const { account, path, channelId } = await channel(ctx, input.channelId);
-    const body = {
-      content: input.text,
-      nonce: id(input.nonce),
-      enforce_nonce: true,
-      allowed_mentions: { parse: [] },
-      flags: 4,
-    };
-    if (input.dryRun) return { posted: false, channelId, text: input.text };
-    const result = await request<Message>(ctx, path, account, body);
-    return { posted: true, channelId, messageId: result.id };
-  },
+  (ctx: Write, input) => run(ctx, "post", input),
 );
 
 const poll = mutation(
@@ -238,51 +219,7 @@ const poll = mutation(
       "Check the configured Discord channel for new messages. The first call sets a baseline without emitting history.",
     input: object({}),
   },
-  async (ctx: Write) => {
-    const { account, path, channelId, guildId } = await channel(ctx);
-    const key = [ctx.user.accounts.discord.id, account.id, channelId];
-    const cursor = () =>
-      ctx.sql
-        .exec<{
-          last_id: string;
-        }>("SELECT last_id FROM cursors WHERE account=? AND bot=? AND channel=?", ...key)
-        .toArray()[0]?.last_id;
-    const before = cursor();
-    const page = await request<Message[]>(
-      ctx,
-      path + (before === undefined ? "?limit=1" : "?limit=100&after=" + before),
-      account,
-    );
-    const ordered = page.sort((a, b) => a.id.length - b.id.length || a.id.localeCompare(b.id));
-    return ctx.sql.transaction(() => {
-      if (cursor() !== before) throw new Error("Concurrent poll. Try again on the next tick.");
-      let emitted = 0;
-      let last = before ?? "0";
-      for (const m of ordered) {
-        if (m.channel_id !== channelId || BigInt(id(m.id)) <= BigInt(last))
-          throw new Error("Unexpected Discord page.");
-        last = m.id;
-        if (before === undefined || m.author.bot) continue;
-        ctx.events.emit(
-          "message.created",
-          { channelId, guildId, messageId: last },
-          {
-            account: account.id,
-            id: last,
-            filters: { channelId },
-            occurredAt: Date.parse(m.timestamp),
-          },
-        );
-        emitted++;
-      }
-      ctx.sql.exec(
-        "INSERT OR REPLACE INTO cursors(account,bot,channel,last_id) VALUES (?,?,?,?)",
-        ...key,
-        last,
-      );
-      return { emitted, initialized: before === undefined, morePossible: page.length === 100 };
-    });
-  },
+  (ctx: Write, input) => run(ctx, "poll", input),
 );
 
 export default defineApp(requirements, {

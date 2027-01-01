@@ -16,16 +16,38 @@ webhook or gateway process is needed.
 Discord user OAuth grants `identify`, `guilds` and `guilds.members.read`.
 It does not provide personal DM history or permission to speak as a user.
 
-## Install
+## Build
 
-Use Bun and an Executor CLI signed in to your intended instance. Enable
-Developer Mode in Discord and copy your own user ID. Keep IDs as strings.
+Blood 0.0.30 implements the Discord requests, account and channel checks,
+response mapping, post policy and polling in `core/`. Executor owns the tool
+schemas, approvals, credentials, HTTP, SQL transactions and event delivery.
+Each invocation gets its own copy of the compiled module's memory.
+
+Use Bun, Blood 0.0.30 and LLVM's `wasm-ld` on the build machine. Put the
+pinned Blood distribution first on `PATH`. Point `BLOOD_WASM_LD` at the
+linker if it is outside `PATH`.
 
 ```sh
+export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
+export BLOOD_TOOLCHAIN=local
 bun install --frozen-lockfile --ignore-scripts
 bun run check
+```
+
+The check runs Blood check and lint, builds a freestanding wasm32 library,
+converts it with Binaryen's `wasm2js` and checks the host bindings with
+`tsrs`. The intermediate Wasm stays on the build machine. The generated
+`executor-app/core.generated.js` is a static module with no runtime imports.
+It is ignored by Git. Rebuild before copying the app and include that file.
+
+## Install
+
+Use an Executor CLI signed in to your intended instance. Enable Developer
+Mode in Discord and copy your own user ID. Keep IDs as strings.
+
+```sh
 mkdir -p .local
-cp -R executor-app .local/discord
+test ! -e .local/discord && cp -R executor-app .local/discord
 ```
 
 In the private copy, set `primary` in `.local/discord/primary.ts` to that
@@ -36,8 +58,12 @@ executor apps create --name Discord --files .local/discord
 executor apps deploy --app <app-id> --files .local/discord --message "Install Discord"
 ```
 
-For upgrades, refresh the private copy with the new source, preserve your ID
-and run only the deploy command. Never commit the private copy.
+For upgrades, rebuild and refresh the private copy while preserving its
+`primary.ts`. Then run only the deploy command. Never commit the private copy.
+
+```sh
+rsync -a --exclude=primary.ts executor-app/ .local/discord/
+```
 
 1. In the app's Accounts tab, connect the Discord user and copy the redirect URI.
 2. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications).

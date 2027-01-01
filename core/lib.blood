@@ -1,0 +1,269 @@
+namespace discord
+
+priv struct Rejected { message: str }
+
+priv fn id(value: str) -> str fails { Rejected } {
+    if value.is_empty() || value.len() > 20 || value.starts_with("0") {
+        fail Rejected { message: "Invalid Discord ID." }
+    }
+    for i in 0..value.len() {
+        if !std.text.is_ascii_digit(value.byte(i)) {
+            fail Rejected { message: "Invalid Discord ID." }
+        }
+    }
+    value.clone()
+}
+
+priv fn field_id(obj: std.json.Cursor, key: str) -> str fails { Rejected } {
+    id(obj.str_or(key, "") ?? "")?
+}
+
+priv fn request(mut out: std.json.Writer, auth: str, path: str, next: str) {
+    out.field_str("kind", "request")
+    out.field_str("auth", auth)
+    out.field_str("path", path)
+    out.field_str("next", next)
+}
+
+priv fn start(
+    mut out: std.json.Writer,
+    op: str,
+    input: std.json.Cursor,
+    scope: std.json.Cursor,
+) fails { std.json.Bad, Rejected } {
+    if op == "botHealth" {
+        field_id(scope, "userId")?
+        field_id(scope, "guildId")?
+        field_id(scope, "channelId")?
+        request(mut out, "bot", "/users/@me", "identity")
+        return
+    }
+    if op == "history" {
+        let limit = input.u64_or("limit", 0) ?? 0
+        if limit < 1 || limit > 100 {
+            fail Rejected { message: "Use an integer limit from 1 to 100." }
+        }
+    }
+    if op == "post" {
+        let text = input.field("text")?.as_str()?
+        let blank = for c in text.chars() {
+            // ECMAScript trim includes BOM and excludes NEXT LINE.
+            if c != 65279 && (c == 133 || !std.text.is_whitespace(c)) {
+                break false
+            }
+        } else { true }
+        if blank || std.text.utf16_count(text) > 2000 {
+            fail Rejected { message: "Supply 1 to 2000 characters." }
+        }
+    }
+    if op == "history" || op == "post" || op == "poll" {
+        if scope.kind()? is .Null {
+            fail Rejected { message: "Connect exactly one scoped Discord bot to use channels." }
+        }
+        if op != "poll" && field_id(input, "channelId")? != field_id(scope, "channelId")? {
+            fail Rejected { message: "Channel not allowed." }
+        }
+    }
+    request(mut out, "oauth", "/users/@me", "identity")
+}
+
+priv fn identity(
+    mut out: std.json.Writer,
+    op: str,
+    input: std.json.Cursor,
+    scope: std.json.Cursor,
+    me: std.json.Cursor,
+    primary: bool,
+) fails { std.json.Bad, Rejected } {
+    let username = me.str_or("username", "")?
+    if me.bool_or("bot", false)? != (op == "botHealth") || username.is_empty() {
+        fail Rejected { message: "Wrong Discord account type." }
+    }
+    let user = field_id(me, "id")?
+    if op != "health" && op != "botHealth" && !primary {
+        fail Rejected { message: "This Discord login is disabled for this installation." }
+    }
+    match op {
+        "health" | "botHealth" | "whoAmI" => {
+            let display = me.str_or("global_name", "")?
+            out.field_str("kind", "result")
+            out.key("value")
+            out.begin_object()
+            out.field_str("externalId", user)
+            out.field_str("username", username)
+            out.field_str("displayName", if display.is_empty() { username.clone() } else { display })
+            out.end_object()
+        },
+        "servers" => {
+            let path = "/users/@me/guilds?limit=200"
+            if input.get_field("after")? is .Some(_) {
+                let after = field_id(input, "after")?
+                path.push("&after=$after")
+            }
+            request(mut out, "oauth", path, "servers")
+        },
+        "membership" => {
+            let guild = field_id(input, "guildId")?
+            request(mut out, "oauth", "/users/@me/guilds/$guild/member", "membership")
+        },
+        _ => {
+            if user != field_id(scope, "userId")? {
+                fail Rejected { message: "Bot is bound to another user." }
+            }
+            let guild = field_id(scope, "guildId")?
+            request(mut out, "oauth", "/users/@me/guilds/$guild/member", "member")
+        },
+    }
+}
+
+priv fn channel(
+    mut out: std.json.Writer,
+    op: str,
+    input: std.json.Cursor,
+    scope: std.json.Cursor,
+    info: std.json.Cursor,
+) fails { std.json.Bad, Rejected } {
+    let channel_id = field_id(scope, "channelId")?
+    if info.str_or("id", "")? != channel_id
+        || info.str_or("guild_id", "")? != field_id(scope, "guildId")?
+        || (info.u64_or("type", 1) ?? 1) != 0 {
+        fail Rejected { message: "Expected the configured server text channel." }
+    }
+    let path = "/channels/$channel_id/messages"
+    if op == "history" {
+        let limit = input.field("limit")?.as_u64()?
+        path.push("?limit=$limit")
+        if input.get_field("before")? is .Some(_) {
+            let before = field_id(input, "before")?
+            path.push("&before=$before")
+        }
+        request(mut out, "bot", path, "history")
+    } else if op == "post" {
+        let nonce = field_id(input, "nonce")?
+        let text = input.field("text")?.as_str()?
+        if input.bool_or("dryRun", true)? {
+            out.field_str("kind", "result")
+            out.key("value")
+            out.begin_object()
+            out.field_bool("posted", false)
+            out.field_str("channelId", channel_id)
+            out.field_str("text", text)
+            out.end_object()
+        } else {
+            request(mut out, "bot", path, "posted")
+            out.key("body")
+            out.begin_object()
+            out.field_str("content", text)
+            out.field_str("nonce", nonce)
+            out.field_bool("enforce_nonce", true)
+            out.key("allowed_mentions")
+            out.begin_object()
+            out.key("parse")
+            out.begin_array()
+            out.end_array()
+            out.end_object()
+            out.field_u64("flags", 4)
+            out.end_object()
+        }
+    } else {
+        out.field_str("kind", "cursor")
+    }
+}
+
+priv fn result(
+    mut out: std.json.Writer,
+    stage: str,
+    data: std.json.Cursor,
+    scope: std.json.Cursor,
+) fails { std.json.Bad, Rejected } {
+    out.field_str("kind", "result")
+    out.key("value")
+    if stage == "membership" {
+        out.begin_object()
+        out.field("nickname", data.opt_str("nick")?)
+        out.field_str("joinedAt", data.field("joined_at")?.as_str()?)
+        out.field("roles", data.field("roles")?.decode<Vec<str>>()?)
+        out.end_object()
+    } else if stage == "posted" {
+        out.begin_object()
+        out.field_bool("posted", true)
+        out.field_str("channelId", field_id(scope, "channelId")?)
+        out.field_str("messageId", data.field("id")?.as_str()?)
+        out.end_object()
+    } else {
+        let page = data
+        out.begin_array()
+        loop {
+            let .Some(item) = page.next_elem()? else { break }
+            out.begin_object()
+            out.field_str("id", item.field("id")?.as_str()?)
+            if stage == "servers" {
+                out.field_str("name", item.field("name")?.as_str()?)
+                out.field_bool("owner", item.field("owner")?.as_bool()?)
+            } else {
+                let author = item.field("author")?
+                out.field_str("author", author.field("username")?.as_str()?)
+                out.field_str("authorId", author.field("id")?.as_str()?)
+                out.field_str("text", item.field("content")?.as_str()?)
+                out.field_str("timestamp", item.field("timestamp")?.as_str()?)
+            }
+            out.end_object()
+        }
+        out.end_array()
+    }
+}
+
+priv fn advance(frame: std.json.Cursor) -> str fails { std.json.Bad, Rejected } {
+    let stage = frame.field("stage")?.as_str()?
+    let op = frame.field("operation")?.as_str()?
+    let input = frame.field("input")?
+    let scope = frame.field("scope")?
+    let data = frame.field("data")?
+    let out = std.json.Writer.new()
+    out.begin_object()
+    match stage {
+        "start" => start(mut out, op, input, scope)?,
+        "identity" => identity(mut out, op, input, scope, data, frame.bool_or("primary", false)?)?,
+        "member" => {
+            let target = field_id(scope, "channelId")?
+            request(mut out, "bot", "/channels/$target", "channel")
+        },
+        "channel" => channel(mut out, op, input, scope, data)?,
+        "cursor" => {
+            let target = field_id(scope, "channelId")?
+            let path = "/channels/$target/messages"
+            if frame.opt_str("before")? is .Some(last) {
+                if last != "0" { id(last)? }
+                path.push("?limit=100&after=$last")
+            } else {
+                path.push("?limit=1")
+            }
+            request(mut out, "bot", path, "poll")
+        },
+        "poll" => poll(mut out, scope, data, frame.opt_str("before")?)?,
+        "posted" | "history" | "membership" | "servers" => result(mut out, stage, data, scope)?,
+        _ => fail Rejected { message: "Unexpected Discord operation." },
+    }
+    out.end_object()
+    out.finish()
+}
+
+priv fn error_response(message: str) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("kind", "error")
+    out.field_str("message", message)
+    out.end_object()
+    out.finish()
+}
+
+// Return the required size if the caller needs a larger output buffer.
+@export("dispatch")
+pub fn dispatch(input: [u8], mut output: [u8]) -> u32 {
+    let response = advance(std.json.Cursor.new(input)) catch {
+        Rejected { message } => error_response(message),
+        std.json.Bad { .. } => error_response("Unexpected Discord response."),
+    }
+    if response.len() <= output.len() { std.slice.copy_from(mut output, response) }
+    response.len().to_u32()
+}

@@ -11,3 +11,5 @@ config.json
 *.log
 *.bak
 .local/
+core/.blood/
+executor-app/core.generated.js

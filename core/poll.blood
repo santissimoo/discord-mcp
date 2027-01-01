@@ -1,0 +1,58 @@
+namespace discord
+
+priv struct Entry { id: str, bot: bool, timestamp: str }
+
+// A valid 20-digit nonce or snowflake can exceed u64.
+priv fn compare_ids(a: str, b: str) -> Ordering {
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    std.text.cmp(a, b)
+}
+
+priv fn poll(
+    mut out: std.json.Writer,
+    scope: std.json.Cursor,
+    data: std.json.Cursor,
+    before: Option<str>,
+) fails { std.json.Bad, Rejected } {
+    let channel_id = field_id(scope, "channelId")?
+    let page = data
+    let entries: Vec<Entry> = []
+    loop {
+        let .Some(item) = page.next_elem()? else { break }
+        if item.str_or("channel_id", "")? != channel_id {
+            fail Rejected { message: "Unexpected Discord page." }
+        }
+        entries.push(Entry {
+            id: field_id(item, "id")?,
+            bot: before.is_some() && item.field("author")?.bool_or("bot", false)?,
+            timestamp: item.str_or("timestamp", "")?,
+        })
+    }
+    entries.sort_by { a, b => compare_ids(a.id, b.id) }
+    let last = before.clone() ?? "0"
+    let emitted: u64 = 0
+    out.field_str("kind", "commit")
+    out.key("events")
+    out.begin_array()
+    for entry in entries {
+        if !(compare_ids(entry.id, last) is .Greater) {
+            fail Rejected { message: "Unexpected Discord page." }
+        }
+        last = entry.id.clone()
+        if before.is_none() || entry.bot { continue }
+        out.begin_object()
+        out.field_str("messageId", last)
+        out.field_str("timestamp", entry.timestamp)
+        out.end_object()
+        emitted += 1
+    }
+    out.end_array()
+    out.field_str("last", last)
+    out.key("value")
+    out.begin_object()
+    out.field_u64("emitted", emitted)
+    out.field_bool("initialized", before.is_none())
+    out.field_bool("morePossible", entries.len() == 100)
+    out.end_object()
+}
