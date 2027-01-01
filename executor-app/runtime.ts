@@ -1,5 +1,19 @@
 import { create } from "./core.generated.js";
 
+export class DiscordError extends Error {}
+
+export const api = "https://discord.com/api/v10";
+
+export async function read(response: Response): Promise<unknown> {
+  if (response.status === 429) {
+    const delay = response.headers.get("retry-after");
+    const seconds = delay && /^\d+(?:\.\d+)?$/.test(delay) ? delay : "a few";
+    throw new DiscordError("Discord rate limited this request. Retry after " + seconds + " seconds.");
+  }
+  if (!response.ok) throw new DiscordError("Discord request failed (HTTP " + response.status + ").");
+  return response.json();
+}
+
 type Identity = { externalId: string; username: string; displayName: string };
 type Poll = { emitted: number; initialized: boolean; morePossible: boolean };
 type Results = {
@@ -100,7 +114,7 @@ export async function execute<K extends Operation>(
     const step = advance<Results[K]>({ operation, stage, input, scope, primary, before, data });
     switch (step.kind) {
       case "error":
-        throw new Error(step.message);
+        throw new DiscordError(step.message);
       case "request":
         data = await host.request(step);
         if (step.columns) return projectPage(data, step.columns) as Results[K];

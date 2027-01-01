@@ -1,17 +1,19 @@
-# Discord MCP for Executor
+# Discord MCP
 
-An MIT-licensed Executor app for one Discord user and an optional channel bot.
-Agents use Executor's existing MCP connection. No extra MCP server, public
-webhook or gateway process is needed.
+Use one connection per client. Choose **standalone stdio** for local reads
+and previews with a Discord OAuth access token, or **Executor** for managed
+OAuth, approved sends and subscriptions. Both use the same Blood core for
+one user and an optional bot scoped to one server text channel. Neither
+requires a public webhook or Discord gateway process.
 
-| Tool | Access |
-| --- | --- |
-| `whoAmI` | Check the linked profile against the configured user ID |
-| `servers` | List the user's servers, with cursor pagination |
-| `membership` | Get the user's own nickname, role IDs and join date |
-| `channels.history` | Read up to 100 recent messages in the configured bot channel |
-| `channels.post` | Preview or send as the bot, with Executor approval |
-| `channels.poll` | Check for new messages and emit ID-only events |
+| Tool | Standalone stdio | Executor |
+| --- | --- | --- |
+| `whoAmI` | Verify the configured profile | Same |
+| `servers` | List up to 200 servers, paginate with `after` | Same |
+| `membership` | Read your nickname, role IDs and nullable join date | Same |
+| `channels.history` | Read up to 100 recent messages as the bot | Same |
+| `channels.post` | Preview only | Preview or send with Executor approval |
+| `channels.poll` | Unavailable | Update the cursor and emit ID-only events |
 
 Discord user OAuth grants `identify`, `guilds` and `guilds.members.read`.
 It does not provide personal DM history or permission to speak as a user.
@@ -19,9 +21,9 @@ It does not provide personal DM history or permission to speak as a user.
 ## Build
 
 Blood 0.0.30 implements the Discord requests, account and channel checks,
-response mapping, post policy and polling in `core/`. Executor owns the tool
-schemas, approvals, credentials, HTTP, SQL transactions and event delivery.
-Each invocation gets its own copy of the compiled module's memory.
+response mapping, post policy and polling in `core/`. Both transports run
+`executor-app/runtime.ts` with fresh module memory per invocation. Only the
+Executor entry point imports the `apps` framework.
 
 Use Bun, Blood 0.0.30 and LLVM's `wasm-ld` on the build machine. The build
 uses `~/.blood/toolchains/v0.0.30/blood` and prepends its directory to the
@@ -40,7 +42,58 @@ converts it with Binaryen's `wasm2js` and checks the host bindings with
 `executor-app/core.generated.js` is a static module with no runtime imports.
 It is ignored by Git. Rebuild before copying the app and include that file.
 
-## Install
+## Standalone stdio
+
+Run the build above first. This mode uses the official MCP SDK over stdin
+and stdout, needs no Executor service, and opens no listening port.
+
+For a separate runtime directory, copy `stdio.ts`, `package.json`,
+`bun.lock`, `executor-app/runtime.ts` and `executor-app/core.generated.js`
+with those relative paths. Run `bun install --production --frozen-lockfile
+--ignore-scripts` there. This installs only the runtime dependencies and
+requires neither the Executor package nor a private `primary.ts`.
+
+For an offline check, run this from the repository root. It works without
+credentials and makes no Discord requests.
+
+```sh
+bun --no-env-file --no-install ./stdio.ts <<'EOF'
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"offline","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+EOF
+```
+
+Expect a response for ID 1 identifying `discord-mcp` and a response for ID 2
+listing five tools. For normal use, have a trusted stdio client launch
+`bun --no-env-file --no-install /absolute/path/to/discord-mcp/stdio.ts`.
+The client must supply the following environment variables from a secure
+source. Keep credentials out of command arguments, source and client logs.
+
+| Variable | Value |
+| --- | --- |
+| `DISCORD_PRIMARY_USER_ID` | Discord user ID authorized to use this connection |
+| `DISCORD_OAUTH_TOKEN` | Current OAuth2 access token for that user with the three scopes above, without the Bearer prefix |
+| `DISCORD_BOT_TOKEN` | Optional dedicated bot token, without the Bot prefix |
+| `DISCORD_BOT_USER_ID` | Authorized operator ID for that bot, matching the primary user |
+| `DISCORD_GUILD_ID` | Bot's allowed server ID |
+| `DISCORD_CHANNEL_ID` | Bot's allowed server text channel ID |
+
+Obtain the access token through a Discord OAuth2 authorization code flow
+for your application. The stdio host does not issue or refresh tokens.
+Replace an expired token in the secure environment and restart the process.
+Never supply a Discord session token. Use decimal strings for IDs.
+
+Call `whoAmI` with `{}` first. The returned `externalId` must match the
+configured user. Each tool checks the login again. Configure all four bot
+variables for channel access and grant only View Channel and Read Message
+History. Pass `channelId` to `channels.history`, optionally with `before`
+and `limit` (default 20). For a preview, pass `channelId`, `text` and a
+numeric string `nonce` to `channels.post`. The only accepted `dryRun`
+value is `true`. The host issues GET requests only. Successful calls include
+JSON text and the same value in `structuredContent.result`.
+
+## Executor installation
 
 Use an Executor CLI signed in to your intended instance. Enable Developer
 Mode in Discord and copy your own user ID. Keep IDs as strings.
@@ -76,7 +129,7 @@ primary account. Verify that only the primary is linked. The tools reject
 any other user ID even if someone changes the link. Account health can still
 verify a saved login independently of tool access.
 
-## Optional channel and events
+## Executor channel and events
 
 Use a dedicated bot authorized for one server text channel. Give it View
 Channel and Read Message History. Grant Send Messages only if needed. Discord

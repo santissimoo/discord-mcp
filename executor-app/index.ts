@@ -21,20 +21,7 @@ import {
 } from "apps";
 import { always } from "apps/operations/approval";
 import { primary } from "./primary.js";
-import { execute, type Operation, type Scope } from "./runtime.js";
-
-const api = "https://discord.com/api/v10";
-
-async function read(response: Response): Promise<unknown> {
-  if (response.status === 429)
-    throw new Error(
-      "Discord rate limited this request. Retry after " +
-        (response.headers.get("retry-after") ?? "a few") +
-        " seconds.",
-    );
-  if (!response.ok) throw new Error("Discord request failed (HTTP " + response.status + ").");
-  return response.json();
-}
+import { api, execute, read, type Operation, type Scope } from "./runtime.js";
 
 function scope({ userId, guildId, channelId }: Scope): Scope {
   return { userId, guildId, channelId };
