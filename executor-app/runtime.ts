@@ -7,7 +7,7 @@ type Results = {
   botHealth: Identity;
   whoAmI: Identity;
   servers: { id: string; name: string; owner: boolean }[];
-  membership: { nickname: string | null; joinedAt: string; roles: string[] };
+  membership: { nickname: string | null; joinedAt: string | null; roles: string[] };
   history: { id: string; author: string; authorId: string; text: string; timestamp: string }[];
   post: { posted: false; channelId: string; text: string } | { posted: true; channelId: string; messageId: string };
   poll: Poll;

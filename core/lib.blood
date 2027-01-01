@@ -197,7 +197,7 @@ priv fn result(
     if stage == "membership" {
         out.begin_object()
         out.field("nickname", data.opt_str("nick")?)
-        out.field_str("joinedAt", data.field("joined_at")?.as_str()?)
+        out.field("joinedAt", data.field("joined_at")?.decode<Option<str>>()?)
         out.field("roles", data.field("roles")?.decode<Vec<str>>()?)
         out.end_object()
     } else {
